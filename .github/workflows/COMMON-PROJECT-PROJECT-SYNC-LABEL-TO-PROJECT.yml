@@ -1,0 +1,194 @@
+name: Sync Label to Project Status
+
+on:
+  issues:
+    types: [labeled, unlabeled]
+
+env:
+  # 프로젝트 번호와 Organization 이름 (각 레포에서 수정)
+  PROJECT_NUMBER: 1
+  ORG_NAME: MapSee-Lab
+
+jobs:
+  sync-to-project:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Update project status based on label
+        uses: actions/github-script@v7
+        with:
+          github-token: ${{ secrets._GITHUB_PAT_TOKEN }}
+          script: |
+            const issueNumber = context.issue.number;
+            const owner = context.repo.owner;
+            const repo = context.repo.repo;
+            const orgName = process.env.ORG_NAME;
+            const projectNumber = parseInt(process.env.PROJECT_NUMBER);
+
+            console.log(`Processing issue #${issueNumber} in ${owner}/${repo}`);
+
+            // 현재 이슈의 라벨 가져오기
+            const { data: issue } = await github.rest.issues.get({
+              owner,
+              repo,
+              issue_number: issueNumber
+            });
+
+            const labels = issue.labels.map(l => l.name);
+            console.log('Current labels:', labels);
+
+            // 라벨 → 프로젝트 상태 매핑 (1:1 매핑)
+            const labelToStatus = {
+              '작업 전': '작업 전',
+              '작업 중': '작업 중',
+              '확인 대기': '확인 대기',
+              '피드백': '피드백',
+              '작업 완료': '작업 완료',
+              '취소': '취소'
+            };
+
+            // 상태 라벨 찾기 (우선순위: 첫 번째 발견된 상태 라벨)
+            let targetStatus = null;
+            for (const label of labels) {
+              if (labelToStatus[label]) {
+                targetStatus = labelToStatus[label];
+                break;
+              }
+            }
+
+            if (!targetStatus) {
+              console.log('No status label found, skipping');
+              return;
+            }
+
+            console.log('Target status:', targetStatus);
+
+            // GraphQL: 프로젝트 정보 가져오기
+            const projectQuery = `
+              query($org: String!, $number: Int!) {
+                organization(login: $org) {
+                  projectV2(number: $number) {
+                    id
+                    fields(first: 20) {
+                      nodes {
+                        ... on ProjectV2SingleSelectField {
+                          id
+                          name
+                          options {
+                            id
+                            name
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            `;
+
+            let projectData;
+            try {
+              projectData = await github.graphql(projectQuery, {
+                org: orgName,
+                number: projectNumber
+              });
+            } catch (error) {
+              console.error('Error fetching project:', error);
+              return;
+            }
+
+            const project = projectData.organization.projectV2;
+            const statusField = project.fields.nodes.find(f => f.name === 'Status');
+
+            if (!statusField) {
+              console.log('Status field not found in project');
+              return;
+            }
+
+            console.log('Status field found:', statusField.id);
+
+            const statusOption = statusField.options.find(o => o.name === targetStatus);
+
+            if (!statusOption) {
+              console.log('Status option not found:', targetStatus);
+              console.log('Available options:', statusField.options.map(o => o.name));
+              return;
+            }
+
+            console.log('Status option found:', statusOption.id);
+
+            // GraphQL: 이슈의 프로젝트 아이템 ID 가져오기
+            const itemQuery = `
+              query($org: String!, $number: Int!) {
+                organization(login: $org) {
+                  projectV2(number: $number) {
+                    items(first: 100) {
+                      nodes {
+                        id
+                        content {
+                          ... on Issue {
+                            id
+                            number
+                            repository {
+                              name
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            `;
+
+            let itemData;
+            try {
+              itemData = await github.graphql(itemQuery, {
+                org: orgName,
+                number: projectNumber
+              });
+            } catch (error) {
+              console.error('Error fetching project items:', error);
+              return;
+            }
+
+            const nodeId = issue.node_id;
+            const projectItem = itemData.organization.projectV2.items.nodes.find(
+              item => item.content?.id === nodeId
+            );
+
+            if (!projectItem) {
+              console.log('Issue not found in project');
+              return;
+            }
+
+            console.log('Project item found:', projectItem.id);
+
+            // GraphQL: 프로젝트 상태 업데이트
+            const updateMutation = `
+              mutation($projectId: ID!, $itemId: ID!, $fieldId: ID!, $optionId: String!) {
+                updateProjectV2ItemFieldValue(
+                  input: {
+                    projectId: $projectId
+                    itemId: $itemId
+                    fieldId: $fieldId
+                    value: {singleSelectOptionId: $optionId}
+                  }
+                ) {
+                  projectV2Item {
+                    id
+                  }
+                }
+              }
+            `;
+
+            try {
+              await github.graphql(updateMutation, {
+                projectId: project.id,
+                itemId: projectItem.id,
+                fieldId: statusField.id,
+                optionId: statusOption.id
+              });
+              console.log('✅ Project status updated to:', targetStatus);
+            } catch (error) {
+              console.error('Error updating project status:', error);
+            }

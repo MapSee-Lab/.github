@@ -1,0 +1,31 @@
+name: Setup Project Template
+
+on:
+  workflow_dispatch:
+    inputs:
+      project_name:
+        description: 'Project name'
+        required: true
+        default: '프로젝트 진행 대시보드'
+        type: string
+
+jobs:
+  create-project:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Install dependencies
+        run: npm install @octokit/rest @octokit/graphql
+
+      - name: Create project template
+        env:
+          GITHUB_TOKEN: ${{ secrets._GITHUB_PAT_TOKEN }}
+          PROJECT_NAME: ${{ github.event.inputs.project_name }}
+        run: node .github/scripts/create-project-template.js
